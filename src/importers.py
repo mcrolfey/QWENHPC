@@ -202,10 +202,21 @@ def detect_format(data) -> str:
     return f"unknown (top-level: {keys})"
 
 
-def collect_json_folders(root: Path, modality: str) -> tuple[list[dict], list[dict], Counter]:
-    """Rows for <root>/<asbestos|non-asbestos>/ folders with images + JSON boxes."""
+def collect_json_folders(root: Path, modality: str, only: list[str] | None = None
+                         ) -> tuple[list[dict], list[dict], Counter]:
+    """Rows for <root>/<asbestos|non-asbestos>/ folders with images + JSON boxes.
+
+    only: read just these sub-folders (e.g. to skip copies of the same photos)."""
     rows, problems, formats = [], [], Counter()
     subdirs = [d for d in sorted(root.iterdir()) if d.is_dir()]
+    if only:
+        missing = sorted(set(only) - {d.name for d in subdirs})
+        if missing:
+            raise SystemExit(f"Sub-folders not found in {root}: {missing}; found {[d.name for d in subdirs]}")
+        skipped = [d.name for d in subdirs if d.name not in only]
+        subdirs = [d for d in subdirs if d.name in only]
+        if skipped:
+            log.info("Skipping sub-folders of %s: %s", root, skipped)
     if not subdirs:
         raise SystemExit(f"No sub-folders in {root}; expected e.g. asbestos/ and non-asbestos/")
     for sub in subdirs:

@@ -90,3 +90,17 @@ def test_class_names_utf16_and_empty_file_skipped(tmp_path):
     res = _run(tmp_path, combined, "--dry_run")
     assert res.returncode == 0, res.stderr
     assert "Ignoring empty" in res.stderr and "{0: 'A-AM', 1: 'A-CF', 2: 'NA-CS'}" in res.stderr
+
+
+def test_macro_folders_skips_copies(tmp_path):
+    import shutil
+    combined = _make(tmp_path)
+    macro = combined / "macro_asbestos"
+    shutil.copytree(macro / "asbestos", macro / "asbestos_half")          # a copy of the same photos
+    res = _run(tmp_path, combined, "--macro_folders", "asbestos", "non-asbestos")
+    assert res.returncode == 0, res.stderr
+    assert "Skipping sub-folders" in res.stderr and "asbestos_half" in res.stderr
+    ids = {r["id"] for r in read_manifest(tmp_path / "data" / "manifest.jsonl")}
+    assert {i for i in ids if i.startswith("smartphone/")} == {"smartphone/p1", "smartphone/n1"}
+    bad = _run(tmp_path, combined, "--macro_folders", "asbestos", "nope", "--dry_run")
+    assert bad.returncode != 0 and "nope" in bad.stderr

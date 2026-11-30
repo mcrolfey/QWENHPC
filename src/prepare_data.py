@@ -204,6 +204,8 @@ def main() -> None:
     g.add_argument("--macro_dir", default=None,
                    help="Folder with asbestos/ and non-asbestos/ sub-folders of macro (smartphone) images "
                         "and JSON box files (LabelMe, COCO or Label Studio).")
+    g.add_argument("--macro_folders", nargs="+", default=None, metavar="NAME",
+                   help="Only these sub-folders of --macro_dir (default: all of them).")
     g.add_argument("--dry_run", action="store_true", help="Report what was found; write no manifest.")
     ap.add_argument("--seed", type=int, default=42)
     add_label_args(ap)
@@ -225,7 +227,7 @@ def main() -> None:
             rows += r
             problems += p
         if args.macro_dir:
-            r, p, formats = collect_json_folders(Path(args.macro_dir), "smartphone")
+            r, p, formats = collect_json_folders(Path(args.macro_dir), "smartphone", args.macro_folders)
             log.info("Macro JSON files by format: %s", dict(formats))
             rows += r
             problems += p
