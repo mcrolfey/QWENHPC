@@ -31,6 +31,13 @@ left out: re-run ``src.augment`` on the new manifest. Example::
     python -m src.near_duplicates --data_dir $DATA --modality smartphone --threshold 4 \
         --output_dir $RESULTS/near_duplicates_smartphone_regroup \
         --regroup manifest_grouped.jsonl
+
+To add newly labelled images later without moving any existing image to another split
+(so the old test set stays the same and old and new models can be compared on it),
+import everything again into a separate manifest and pass the current one with
+``--keep_splits_from``. Example::
+
+    python -m src.near_duplicates --data_dir $DATA --modality smartphone --threshold 4         --manifest $DATA/manifest_macro_v2_import.jsonl         --keep_splits_from $DATA/manifest_grouped.jsonl --batch_name v2         --output_dir $RESULTS/near_duplicates_smartphone_v2 --regroup manifest_v2.jsonl
 """
 
 from __future__ import annotations
@@ -224,6 +231,119 @@ def regroup(args, records_all: list[dict], data_dir: Path, out_dir: Path) -> Non
     }, indent=2))
 
 
+def extend_splits(args, records_all: list[dict], data_dir: Path, out_dir: Path) -> None:
+    """Add newly imported images to an existing split without moving any image already in it.
+
+    records_all is a fresh import (prepare_data) that holds the old images and the new ones.
+    Images found in --keep_splits_from (matched by image path) keep their id, sample_id and
+    split. A new image that is a near-duplicate of old images joins their split; one that
+    links old images of different splits cannot go anywhere without crossing, so it is left
+    out. The remaining new images are split among themselves like a fresh dataset. Other
+    modalities are copied unchanged from the old manifest, so their models stay valid.
+    """
+    from collections import Counter
+
+    from src.manifest import write_manifest
+    from src.prepare_data import grouped_split
+
+    old_all = read_manifest(args.keep_splits_from)
+    old = {str(resolve_image(r, data_dir)): r for r in old_all
+           if r["modality"] == args.modality and "augmented_from" not in r}
+    others = [r for r in old_all if r["modality"] != args.modality and "augmented_from" not in r]
+    mod = [r for r in records_all if r["modality"] == args.modality and "augmented_from" not in r]
+
+    hashes = hash_all([str(resolve_image(r, data_dir)) for r in mod], args.workers)
+    keep = [i for i, h in enumerate(hashes) if h is not None]
+    if len(keep) < len(mod):
+        log.warning("%d unreadable images are left out of the new manifest", len(mod) - len(keep))
+    mod = [mod[i] for i in keep]
+    h = np.stack([hashes[i] for i in keep])
+
+    is_old, relabelled = [], 0
+    for r in mod:
+        o = old.get(str(resolve_image(r, data_dir)))
+        is_old.append(o is not None)
+        if o is not None:
+            relabelled += o["label"] != r["label"]
+            r.update(id=o["id"], sample_id=o["sample_id"], split=o["split"])
+            if "added_in" in o:
+                r["added_in"] = o["added_in"]
+        else:
+            r["added_in"] = args.batch_name
+    n_new = len(mod) - sum(is_old)
+    missing = len(old) - sum(is_old)
+    if n_new == 0:
+        raise SystemExit(f"No new {args.modality} images: every image is already in {args.keep_splits_from}")
+
+    pairs = close_pairs(h, args.threshold)
+    first_of: dict[str, int] = {}
+    for i, r in enumerate(mod):                      # old groups (shared sample_id) stay linked
+        first_of.setdefault(r["sample_id"], i)
+        pairs.append((first_of[r["sample_id"]], i))
+    group = connected_groups(len(mod), pairs)
+    members: dict[int, list[int]] = {}
+    for i, g in enumerate(group):
+        members.setdefault(g, []).append(i)
+
+    dropped, joined, fresh = set(), 0, []
+    for g, idx in members.items():
+        old_idx = [i for i in idx if is_old[i]]
+        new_idx = [i for i in idx if not is_old[i]]
+        if not new_idx:
+            continue
+        splits = {mod[i]["split"] for i in old_idx}
+        if len(splits) > 1:
+            dropped.update(new_idx)                  # would join images of different splits
+        elif splits:
+            anchor = mod[old_idx[0]]
+            for i in new_idx:
+                mod[i].update(split=anchor["split"], sample_id=anchor["sample_id"])
+            joined += len(new_idx)
+        else:
+            if len(new_idx) > 1:
+                for i in new_idx:
+                    mod[i]["sample_id"] = f"{args.modality}/{args.batch_name}_group{g:05d}"
+            fresh += [mod[i] for i in new_idx]
+    for r in fresh:
+        r["_key"] = r["label"]
+    if fresh:
+        grouped_split(fresh, args.val_frac, args.test_frac, args.seed)
+    for r in fresh:
+        r.pop("_key")
+
+    kept = [r for i, r in enumerate(mod) if i not in dropped]
+    crossing = sum(mod[a]["split"] != mod[b]["split"] for a, b in pairs
+                   if a not in dropped and b not in dropped)
+    added = Counter((r["split"], r["label"]) for i, r in enumerate(mod) if not is_old[i] and i not in dropped)
+    total = Counter((r["split"], r["label"]) for r in kept)
+    log.info("%d old images kept their split (%d have a new label); %d old images are no longer found",
+             sum(is_old), relabelled, missing)
+    log.info("%d new images: %d joined the split of a near-duplicate old image, %d split as new groups, "
+             "%d left out because they link old images of different splits", n_new, joined, len(fresh),
+             len(dropped))
+    log.info("New images per split and class:\n%s",
+             "\n".join(f"  {s:<6} {lab:<16} {n}" for (s, lab), n in sorted(added.items())))
+    log.info("All %s images per split and class:\n%s", args.modality,
+             "\n".join(f"  {s:<6} {lab:<16} {n}" for (s, lab), n in sorted(total.items())))
+    log.info("Near-duplicate pairs across splits: %d", crossing)
+
+    out_path = Path(args.regroup)
+    out_path = out_path if out_path.is_absolute() else data_dir / out_path
+    write_manifest(others + kept, out_path)
+    log.info("Wrote %s (%d records). Re-run src.augment on it with a new --out_subdir.", out_path,
+             len(others) + len(kept))
+    (out_dir / "extend.json").write_text(json.dumps({
+        "modality": args.modality, "threshold": args.threshold, "manifest": str(out_path),
+        "kept_from": str(args.keep_splits_from), "batch_name": args.batch_name,
+        "old_images": sum(is_old), "old_relabelled": relabelled, "old_missing": missing,
+        "new_images": n_new, "new_joined_old_group": joined, "new_split_fresh": len(fresh),
+        "new_left_out": len(dropped), "crossing_pairs": crossing,
+        "left_out": [mod[i]["image"] for i in sorted(dropped)],
+        "added_counts": {f"{s}/{lab}": n for (s, lab), n in sorted(added.items())},
+        "split_counts": {f"{s}/{lab}": n for (s, lab), n in sorted(total.items())},
+    }, indent=2))
+
+
 def side_by_side(a: Path, b: Path, out: Path, height: int = 384) -> None:
     ims = []
     for p in (a, b):
@@ -272,6 +392,11 @@ def main() -> None:
     g.add_argument("--val_frac", type=float, default=0.15)
     g.add_argument("--test_frac", type=float, default=0.15)
     g.add_argument("--seed", type=int, default=42)
+    g.add_argument("--keep_splits_from", default=None, metavar="OLD_MANIFEST",
+                   help="With --regroup: --manifest is a fresh import with old and new images; images "
+                        "already in OLD_MANIFEST keep their split and only the new ones are assigned.")
+    g.add_argument("--batch_name", default="new",
+                   help="Recorded as 'added_in' on the new images (with --keep_splits_from).")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
@@ -279,8 +404,10 @@ def main() -> None:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     all_records = read_manifest(args.manifest or data_dir / "manifest.jsonl")
+    if args.keep_splits_from and not args.regroup:
+        raise SystemExit("--keep_splits_from needs --regroup NEW_MANIFEST")
     if args.regroup:
-        regroup(args, all_records, data_dir, out_dir)
+        (extend_splits if args.keep_splits_from else regroup)(args, all_records, data_dir, out_dir)
         return
     records = [r for r in all_records if r["modality"] == args.modality and "augmented_from" not in r]
     ref = [r for r in records if r.get("split") == args.reference_split]
