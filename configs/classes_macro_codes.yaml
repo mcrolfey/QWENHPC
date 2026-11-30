@@ -13,7 +13,7 @@ aliases:
   crysotile_organic_fiber: a_cry_of
   crysotile_organic_fiber_cement_sheet: a_cry_of_cs
 
-drop: [unknown, unclear, inconclusive]
+drop: [unknown, unclear, inconclusive, person]
 unknown_policy: error
 
 binary:
