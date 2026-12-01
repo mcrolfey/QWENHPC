@@ -2,7 +2,7 @@
 
 Oct 31, 2026 · @mick
 
-A fine-tuned Qwen2.5-VL-7B model detects asbestos with 0.909 balanced accuracy on microscope images and 0.952 on macro smartphone images. The accuracy gap (0.907 vs 0.952) is not statistically significant (Fisher's exact test, p = 0.094). Neither model works on the other image type. Retrained with synthetic copies of its training images, the macro model scored 1.000 on the same test images, which makes the gap significant (p = 3.0 × 10⁻⁶). It also scored 1.000 on the 99 test images that have no near-duplicate in the training set, and again 1.000 after the macro images were re-split so that near-duplicates never cross splits (the original macro model scored 0.960 there). The microscope model's highest-scoring tiles contain annotated fibres far more often than chance (within-image AUC 0.825), but tiles without annotated fibres in asbestos images also score high, and inspection showed that these often hold fibres the annotators did not box. Naming the asbestos type, the macro model with synthetic data is correct on 148 of 151 test images (balanced accuracy 0.919). The best microscope type model reaches balanced accuracy 0.590 over seven classes once its decisions are corrected for the class mix it saw in training; in the classes both datasets share it trails the macro model (balanced accuracy 0.592 vs 0.943; accuracy 0.732 vs 0.980, p = 2.5 × 10⁻¹⁵).
+A fine-tuned Qwen2.5-VL-7B model detects asbestos with 0.909 balanced accuracy on microscope images and 0.952 on macro smartphone images. The accuracy gap (0.907 vs 0.952) is not statistically significant (Fisher's exact test, p = 0.094). Neither model works on the other image type. Retrained with synthetic copies of its training images, the macro model scored 1.000 on the same test images, which makes the gap significant (p = 3.0 × 10⁻⁶). It also scored 1.000 on the 99 test images that have no near-duplicate in the training set, and again 1.000 after the macro images were re-split so that near-duplicates never cross splits (the original macro model scored 0.960 there). The microscope model's highest-scoring tiles contain annotated fibres far more often than chance (within-image AUC 0.825), but tiles without annotated fibres in asbestos images also score high, and inspection showed that these often hold fibres the annotators did not box. Naming the asbestos type, the macro model with synthetic data is correct on 148 of 151 test images (balanced accuracy 0.919). The best microscope type model reaches balanced accuracy 0.590 over seven classes once its decisions are corrected for the class mix it saw in training; in the classes both datasets share it trails the macro model (balanced accuracy 0.592 vs 0.943; accuracy 0.732 vs 0.980, p = 2.5 × 10⁻¹⁵). With the macro dataset tripled to 2,968 photos, the macro model with synthetic data scores 0.991 on asbestos vs non-asbestos and names the type correctly in 432 of 449 test photos, and it is as good as before on the earlier test photos.
 
 ## Results at a glance
 
@@ -345,6 +345,62 @@ p values compare each microscope model with the macro model.
 - The own-class comparison is indicative only: the microscope model chooses among five asbestos types (including amosite and crocidolite), the macro model among three chrysotile types.
 - Training length does not explain the gap. Tripling the microscope model's training raised its shared-class accuracy only from 0.830 to 0.864, still far below the macro model's 0.980, and lowered its balanced accuracy. The comparison still mixes image type with data (the macro model also had synthetic data), so it shows what these models reach, not that macro images are inherently better for naming the type.
 
+## Macro model with more images
+
+The macro dataset was tripled, from 995 to 2,968 photos, and both macro models were retrained on it: one without synthetic data (phone\_v2) and one with synthetic data (phone\_aug\_v2). On the new test set of 449 photos, the model with synthetic data detects asbestos with 0.991 accuracy and names the type correctly in 432 of 449 photos. Without synthetic data it reaches 0.940 and 406 of 449. On the photos the earlier models were tested on, the new model is as good as the old one, so the extra photos did not cost anything there. The gain is a three-times larger test set and better results on the rare types.
+
+**How the new photos were added.** 1,973 new photos and LabelMe files were added to the existing asbestos and non-asbestos folders. Two folders of half-size copies of the original photos were left out, and 8 photos with no usable box were skipped. The person boxes in the new labels were dropped. To keep the comparison with the earlier models fair, the split was extended rather than redone:
+
+- All 995 earlier photos kept their train, validation or test split. None changed label and none were missing.
+- Each new photo was checked for near-duplicates (perceptual hash, distance ≤ 4) against old and new photos. None was a near-duplicate of an earlier photo, so all 1,973 new photos were split 70/15/15 as new near-duplicate groups.
+- No near-duplicate pair crosses a split.
+- The microscope data is unchanged.
+
+| Class | Train | Validation | Test | Of which new |
+| --- | --- | --- | --- | --- |
+| Chrysotile (A-CRY) | 1,003 | 216 | 216 | 1,021 |
+| Chrysotile and organic fibre (A-CRY-OF) | 26 | 8 | 7 | 3 |
+| Chrysotile, organic fibre and cement sheet (A-CRY-OF-CS) | 44 | 12 | 11 | 21 |
+| Cement sheet, non-asbestos (NA-CS) | 995 | 215 | 215 | 928 |
+| Total | 2,068 | 451 | 449 | 1,973 |
+
+Almost all new photos are of the two common classes; the two rare asbestos classes gained only 24 photos between them, so their test sets stay small (7 and 11 photos).
+
+**Training.** Both models use the same settings as the earlier macro models (QLoRA, up to 3 epochs, best checkpoint on validation loss, binary and type questions). The synthetic copies were made with the same box-preserving augmentation as before, from the new training split only. The decision threshold was again chosen on the validation split.
+
+**Asbestos vs non-asbestos** (449 test photos):
+
+| Macro model | Decision rule (chosen on validation) | Accuracy (95% CI) | Balanced accuracy | Sensitivity | Specificity | ROC-AUC |
+| --- | --- | --- | --- | --- | --- | --- |
+| More images, no synthetic data | P(asbestos) ≥ 0.755 | 0.940 (0.917–0.961) | 0.942 | 0.902 | 0.981 | 0.983 |
+| More images, with synthetic data | P(asbestos) ≥ 0.706 | 0.991 (0.981–0.998) | 0.991 | 0.991 | 0.991 | 1.000 |
+
+Without synthetic data the model misses 23 of 234 asbestos photos; with it, it misses 2 and wrongly flags 2 of 215 cement sheet photos.
+
+**Asbestos type** (449 test photos, four classes):
+
+| Macro model | Correct | Accuracy | Balanced accuracy | Macro F1 | Cohen's κ |
+| --- | --- | --- | --- | --- | --- |
+| More images, no synthetic data | 406 | 0.904 | 0.652 | 0.666 | 0.820 |
+| More images, with synthetic data | 432 | 0.962 | 0.838 | 0.819 | 0.930 |
+
+| True class | Test photos | Correct, no synthetic data | Correct, with synthetic data |
+| --- | --- | --- | --- |
+| Chrysotile | 216 | 189 | 207 |
+| Chrysotile and organic fibre | 7 | 4 | 6 |
+| Chrysotile, organic fibre and cement sheet | 11 | 2 | 6 |
+| Cement sheet | 215 | 211 | 213 |
+
+Without synthetic data, the most common error is calling chrysotile cement sheet (22 photos); with synthetic data that drops to 2. The class with chrysotile, organic fibre and cement sheet is still the hardest: 5 of its 11 photos are called plain chrysotile, the class it most resembles.
+
+**Comparisons:**
+
+- **Synthetic data vs none, same new test set** (type, paired on 394 test samples): 0.957 vs 0.909 accuracy, McNemar's test p = 0.0008. Synthetic data still helps clearly with three times as many real photos.
+- **New vs earlier synthetic-data model, on the earlier test photos** (paired on the 121 test samples both were tested on): asbestos vs non-asbestos 0.992 vs 1.000 (p = 1.0); type 0.959 vs 0.975 (p = 0.63). There is no evidence of a difference, so adding the new photos did not make the model worse on the photos it was tested on before.
+- **Microscope vs macro** (unpaired, Fisher's exact test): asbestos vs non-asbestos 0.907 vs 0.991 (p = 2.1 × 10⁻¹²); type, on the classes both datasets share, 0.732 vs 0.964 (p = 2.1 × 10⁻³¹). The macro advantage is now measured on 449 instead of 145–151 photos and is clearer than before.
+
+**What this means.** The earlier perfect scores came from a small test set; on three times as many test photos the synthetic-data model is slightly below perfect (4 errors in 449 on asbestos vs non-asbestos), with a 95% interval of 0.981–0.998. The rare type classes remain the weak point because the new photos added few of them: more photos of chrysotile with organic fibre, with or without cement sheet, are the most direct way to improve them.
+
 ## Limitations
 
 The headline numbers are a single training run per model, and seven factors could bias them or the comparison between image types.
@@ -353,7 +409,7 @@ The headline numbers are a single training run per model, and seven factors coul
 | --- | --- | --- |
 | Splits per image, not per specimen | Several microscope fields of the same sample may sit in both training and test, which would inflate the microscope score | Rebuild the splits with a specimen id (`--sample_id_regex`) and re-run |
 | Unequal training | 11,818 microscope images, 1 epoch on 4 tiles each, vs 995 macro images for up to 3 epochs. The gap mixes image type with data size and training length | Match training budgets, or train one model on both image types and test it on each |
-| Small macro test set (145 images) | Wide intervals; p = 0.094 means no evidence of a difference, not evidence of equality | More macro images, or cross-validation so every image is tested once |
+| Small macro test set (145 images) | Wide intervals; p = 0.094 means no evidence of a difference, not evidence of equality | More macro images, or cross-validation so every image is tested once. Done: the macro test set is now 449 photos (see Macro model with more images) |
 | Different class mixes | Microscope negatives include organic fibre and cement sheet; macro negatives are cement sheet only | Report results per class; compare on shared classes |
 | No offline augmentation | Only on-the-fly flips were used; results may improve with the box-preserving augmentation | Done for the macro model (see Macro model with synthetic training data); not yet for the microscope model |
 | Labels from boxes | 1,342 images had boxes of several classes; image labels follow the largest asbestos box | Check a sample of multi-class images by hand |
