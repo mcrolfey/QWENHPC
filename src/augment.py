@@ -13,8 +13,8 @@ so grouped splits and paired statistics remain valid.
 Modality-specific presets:
 
 * microscopic: exact flips/90-degree rotations, mild affine, brightness/contrast,
-  blur/noise, CLAHE. Hue is NOT shifted: in polarised light / dispersion
-  staining microscopy the colours are diagnostic of the fibre type.
+  blur/noise, CLAHE. Hue is NOT shifted: fibre colour helps tell the
+  fibre types apart (e.g. blue crocidolite, brown amosite).
 * smartphone: flips, affine, perspective, lighting/colour/gamma jitter, motion
   blur, JPEG compression - i.e. realistic phone-capture variation.
 

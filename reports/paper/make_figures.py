@@ -25,7 +25,7 @@ def box(x, y, w, h, text, fc="#ffffff", ec=INK2, bold=False):
 def arrow(x0, y0, x1, y1):
     ax.annotate("", (x1, y1), (x0, y0), arrowprops=dict(arrowstyle="-|>", color=INK2, lw=0.9))
 
-rows = [(29, "Microscope\n(PLM micrographs)", "512 × 512 px tiles\n(~61 per image)",
+rows = [(29, "Microscope\n(phone microscope)", "512 × 512 px tiles\n(~61 per image)",
          "Tile P(asbestos)\n→ top-3 mean rule"),
         (6, "Macro\n(smartphone photos)", "Whole image\n(≤1,024 visual tokens)",
          "Image P(asbestos)\n→ threshold")]

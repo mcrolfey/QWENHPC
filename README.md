@@ -270,8 +270,8 @@ albumentations, transforming image and Pascal VOC boxes together:
 * **Microscopic:** flips and 90° rotations (exact for boxes), mild affine
   (rotation uses the `ellipse` box method, which keeps boxes around thin,
   rotated fibres tight), brightness/contrast, CLAHE, blur, noise. **Hue is
-  never shifted**, because polarised-light and dispersion-staining colours
-  identify the fibre type.
+  never shifted**, because fibre colour helps tell the fibre types apart
+  (e.g. blue crocidolite, brown amosite).
 * **Smartphone:** flips, affine, perspective, lighting/colour/gamma, motion
   blur, JPEG compression.
 * Boxes with less than `--min_visibility` of their area left are removed.

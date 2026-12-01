@@ -300,7 +300,7 @@ The second research task is naming the material class, not only whether asbestos
 **Keeping the rare classes.** Training already sampled every class equally often (inverse-frequency sampling), so each tile of a rare class was repeated many times per epoch: amosite has about 18 training images. Two further runs (type question only, up to 3 epochs, otherwise the same settings) tried to stop the model memorising those few tiles:
 
 - **Rare-class settings:** classes sampled in proportion to the square root of their size instead of equally, and the checkpoint chosen on the validation loss averaged per class rather than per example.
-- **Rare-class settings + synthetic data:** as above, plus 20 synthetic copies of every training image of amosite, crocidolite and chrysotile with organic fibre (flips, rotations, mild affine and brightness changes, blur and noise; colour hue is not changed because it is diagnostic in polarised-light microscopy).
+- **Rare-class settings + synthetic data:** as above, plus 20 synthetic copies of every training image of amosite, crocidolite and chrysotile with organic fibre (flips, rotations, mild affine and brightness changes, blur and noise; colour hue is not changed because fibre colour helps tell the types apart).
 
 Both runs kept their epoch-1 checkpoint: the per-class validation loss rose after the first epoch (0.406, 0.524, 0.591 and 0.440, 0.482, 0.522), consistent with the model memorising rare-class tiles when trained longer.
 
