@@ -108,7 +108,8 @@ def add_data_args(ap: argparse.ArgumentParser) -> None:
     g.add_argument("--modality", choices=["microscopic", "smartphone", "unified"], required=True)
     g.add_argument("--data_dir", required=True, help="Root that manifest image paths are relative to.")
     g.add_argument("--manifest", default=None, help="Default: <data_dir>/manifest.jsonl")
-    g.add_argument("--task", choices=["binary", "type", "both"], default="both")
+    g.add_argument("--task", choices=["binary", "type", "both", "detect"], default="both",
+                   help="'detect': answer with a JSON list of bounding boxes and class names (src.detect).")
     g.add_argument("--tile_size", type=int, default=512, help="Tile size for microscopic images; 0 disables.")
     g.add_argument("--tile_overlap", type=float, default=0.0)
     g.add_argument("--tile_all_modalities", action="store_true", help="Also tile smartphone images.")
@@ -126,6 +127,13 @@ def add_data_args(ap: argparse.ArgumentParser) -> None:
     g.add_argument("--online_aug", action="store_true", help="Random flips/rot90 at load time.")
     g.add_argument("--shuffle_options", action="store_true", help="Shuffle option order in type prompts.")
     g.add_argument("--exclude_augmented", action="store_true", help="Ignore offline augmented records.")
+    g.add_argument("--empty_tiles_per_image", type=int, default=1,
+                   help="detect: tiles without boxes per image, answer []. Fibres are not all boxed, so "
+                        "these may hold unboxed fibres; keep the number small.")
+    g.add_argument("--max_boxes", type=int, default=40, help="detect: largest N boxes per training answer.")
+    g.add_argument("--max_val_images", type=int, default=0,
+                   help="Seeded, class-stratified subset of validation images for the validation loss "
+                        "(0 = all).")
     g.add_argument("--min_pixels", type=int, default=256 * 28 * 28)
     g.add_argument("--max_pixels", type=int, default=1024 * 28 * 28)
 
@@ -200,12 +208,30 @@ def main() -> None:
     cfg = data_config_from_args(args)
     manifest = args.manifest or str(Path(args.data_dir) / "manifest.jsonl")
 
-    train_ds = AsbestosVLMDataset(manifest, args.data_dir, space, cfg, split="train", train=True, seed=args.seed)
+    detect = args.task == "detect"
+    if detect:
+        from src.detect import DetectConfig, DetectionDataset, detect_config_from_args
+        cfg = detect_config_from_args(args)
+        train_ds = DetectionDataset(manifest, args.data_dir, space, cfg, split="train", train=True, seed=args.seed)
+        eval_cfg = DetectConfig.from_dict({**cfg.to_dict(), "online_aug": False,
+                                           "max_tiles_per_image": args.max_val_tiles_per_image})
+        val_ds = DetectionDataset(manifest, args.data_dir, space, eval_cfg, split="val", train=False,
+                                  seed=args.seed, select_tiles=True, answers=True)
+        if args.balance:
+            log.warning("--balance is ignored for the detect task (an example holds several classes)")
+            args.balance = False
+    else:
+        train_ds = AsbestosVLMDataset(manifest, args.data_dir, space, cfg, split="train", train=True, seed=args.seed)
+        eval_cfg = DataConfig.from_dict({**cfg.to_dict(), "tile_label_source": "image", "online_aug": False,
+                                         "max_tiles_per_image": args.max_val_tiles_per_image})
+        val_ds = AsbestosVLMDataset(manifest, args.data_dir, space, eval_cfg, split="val", train=False,
+                                    seed=args.seed)
     if args.max_train_samples:
         train_ds.items = train_ds.items[: args.max_train_samples]
-    eval_cfg = DataConfig.from_dict({**cfg.to_dict(), "tile_label_source": "image", "online_aug": False,
-                                     "max_tiles_per_image": args.max_val_tiles_per_image})
-    val_ds = AsbestosVLMDataset(manifest, args.data_dir, space, eval_cfg, split="val", train=False, seed=args.seed)
+    if args.max_val_images:
+        from src.detect import sample_records
+        keep = {r["id"] for r in sample_records(val_ds.records, val_ds.truth, args.max_val_images, args.seed)}
+        val_ds.items = [it for it in val_ds.items if val_ds.records[it.rec_idx]["id"] in keep]
     if len(train_ds) == 0:
         raise SystemExit("Empty training set - check --modality, --manifest and the class config.")
     log.info("Train: %s", train_ds.summary())
@@ -213,7 +239,7 @@ def main() -> None:
 
     space.to_json(out / "label_space.json")
     with open(out / "train_config.json", "w", encoding="utf-8") as fh:
-        json.dump({"args": vars(args), "data_config": cfg.to_dict()}, fh, indent=2)
+        json.dump({"args": vars(args), ("detect_config" if detect else "data_config"): cfg.to_dict()}, fh, indent=2)
 
     processor = load_processor(args.model_name, args.min_pixels, args.max_pixels)
     model = load_model_for_training(
@@ -244,7 +270,8 @@ def main() -> None:
         save_steps=args.eval_steps or 500,
         save_total_limit=args.save_total_limit,
         load_best_model_at_end=has_val,
-        metric_for_best_model="eval_balanced_loss" if args.select_on == "balanced_loss" else "eval_loss",
+        metric_for_best_model="eval_balanced_loss" if args.select_on == "balanced_loss" and not detect
+        else "eval_loss",
         greater_is_better=False,
         gradient_checkpointing=False,  # enabled on the model in load_model_for_training
         remove_unused_columns=False,
@@ -267,7 +294,7 @@ def main() -> None:
         data_collator=VLMCollator(processor, mode="train"),
         callbacks=callbacks,
         sample_weights=train_ds.sample_weights(args.balance_power) if args.balance else None,
-        eval_groups=val_ds.class_keys() if has_val else None,
+        eval_groups=val_ds.class_keys() if has_val and not detect else None,
     )
 
     resume = None

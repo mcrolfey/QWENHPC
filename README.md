@@ -93,7 +93,8 @@ asbestos-vlm-hpc/
 │   ├── localisation.py  # do high-scoring microscope tiles contain the annotated fibres?
 │   ├── yolo_data.py     # manifest boxes -> YOLO detection dataset
 │   ├── yolo_train.py    # train a YOLO detector, per-class test scores
-│   └── autolabel.py     # YOLO boxes -> LabelMe JSON to review
+│   ├── autolabel.py     # YOLO boxes -> LabelMe JSON to review
+│   └── detect.py        # VLM object detection: box answers, prediction, mAP, comparisons
 ├── slurm/
 │   ├── common.sh        # shared paths/modules/venv (edit once)
 │   ├── augment.sh       # CPU job: offline augmentation
@@ -101,6 +102,9 @@ asbestos-vlm-hpc/
 │   ├── train_phone.sh   # GPU job: smartphone model
 │   ├── train_unified.sh # GPU job: optional model trained on both
 │   ├── train_yolo.sh    # GPU job: YOLO box detector for autolabelling macro photos
+│   ├── train_detect.sh  # GPU job: VLM detection model (MODALITY=microscopic|smartphone)
+│   ├── detect_evaluate.sh  # GPU job: detection predictions, models x test sets
+│   ├── detect_metrics.sh   # CPU job: detection scores, comparisons, summary
 │   └── evaluate.sh      # GPU job: cross-domain matrix + statistics
 ├── tests/               # CPU unit tests (labels, boxes, augmentation, stats)
 ├── requirements.txt
@@ -530,6 +534,50 @@ lower it to miss fewer boxes, at the cost of more to delete. Runs on CPU too, sl
 The export warns about photos whose EXIF orientation turns them by 90°: LabelMe
 draws boxes on the turned photo, but the macro importer clipped boxes to the stored
 size, so their boxes may be cut short. `export_summary.json` lists them.
+
+## 5. Object detection with the VLM (bounding boxes)
+
+The same experiment, with the model asked to **locate** the annotated objects instead
+of classifying the image: a micro and a macro detection model (`--task detect`), the
+zero-shot base model, every model on both test sets, and the same comparisons. The
+model answers in Qwen2.5-VL's own grounding format, a JSON list of
+`{"bbox_2d": [x1, y1, x2, y2], "label": "<class name>"}`, with coordinates in the
+resized image it sees. Microscope images are tiled as before (512 px, 10% overlap);
+boxes from overlapping tiles are mapped back to the image and duplicates merged.
+
+```bash
+# train (same QLoRA recipe as the classifiers; resubmit to resume)
+sbatch --account=oz460 --partition=milan-gpu --gres=gpu:a100:1 --export=ALL,MODALITY=microscopic slurm/train_detect.sh
+sbatch --account=oz460 --partition=milan-gpu --gres=gpu:a100:1 --export=ALL,MODALITY=smartphone  slurm/train_detect.sh
+# predict: models x test sets + zero-shot, split over 4 GPUs, then score on the CPU
+sbatch --account=oz460 --partition=milan-gpu --gres=gpu:a100:1 --array=0-3 slurm/detect_evaluate.sh
+sbatch --account=oz460 --dependency=afterok:<array_jobid> slurm/detect_metrics.sh
+```
+
+* **Training data.** Microscope: up to 4 tiles with boxes per image plus 1 tile without
+  boxes (answer `[]`), 1 epoch. The boxes do not mark every fibre, so tiles without
+  boxes may hold fibres; that is why there are few of them. Macro: whole photos, up
+  to 3 epochs. Synthetic copies in the manifest are used for training, never testing.
+* **Test images.** Every tile of a microscope image needs a generated answer, so by
+  default a seeded, class-stratified subset of `MICRO_MAX_IMAGES=300` microscope test
+  images is used (0 = all). All macro test images are used.
+* **Box confidence.** Generation gives no score per box; each box gets the geometric
+  mean probability of the tokens that wrote it. It only ranks boxes for AP.
+* **Scores** (`$RESULTS_DIR/detect/<model>_on_<testset>/metrics.json`): AP at IoU 0.5
+  (mAP50) and 0.5:0.95, and precision / recall / F1 at IoU 0.5, in four views: `any`
+  (class-agnostic), `binary` (asbestos / non-asbestos boxes), `type` (original classes,
+  in-domain only) and `shared` (`configs/class_mapping_shared.yaml`, for micro vs macro
+  and cross-domain). 95% intervals come from a bootstrap over specimens.
+  `predictions.csv` turns the boxes into an image decision (any asbestos box =
+  asbestos found), in the classification format, so the two can be compared.
+  `previews/` shows annotations in green and predictions in red.
+* **Comparisons** (`comparisons/*.json`): mAP50 and P/R/F1 differences with bootstrap
+  CIs and p-values, paired by specimen when two runs share test images (cross-domain,
+  vs zero-shot), unpaired for micro vs macro; Holm correction across views. The
+  `*_image_level.json` files use McNemar / Fisher on the image decision.
+* **Incomplete boxes.** Microscope annotations do not mark every fibre, so a correct
+  box on an unboxed fibre counts as a false positive: precision and mAP are lower
+  bounds there. Recall is not affected.
 
 ## Notes and caveats
 
