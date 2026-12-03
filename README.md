@@ -578,6 +578,28 @@ sbatch --account=oz460 --dependency=afterok:<array_jobid> slurm/detect_metrics.s
 * **Incomplete boxes.** Microscope annotations do not mark every fibre, so a correct
   box on an unboxed fibre counts as a false positive: precision and mAP are lower
   bounds there. Recall is not affected.
+* **Fibre-friendly scores.** Fibres are thin and often diagonal, so their boxes are
+  mostly empty and a slightly shorter or shifted box falls below IoU 0.5; tiling also
+  cuts long fibres into pieces. So every view also reports mAP at IoU 0.25 and 0.1,
+  the **hit** rule (at least half of the smaller box lies inside the other, and the
+  areas differ at most 10×; one-to-one, as for AP), **on-fibre precision** (boxes that
+  hit any annotated box of their class, several pieces of one fibre all count) and
+  **covered recall** (annotated boxes hit by at least one box). Everything is repeated
+  with **tile pieces stitched** (`views_stitched`, `*_stitched` files): same-class boxes
+  from different tiles that each touch their tile's edge and touch each other (8 px)
+  become one box.
+* **Do the box labels agree with the class labels?** `box_label_agreement`: for boxes
+  that landed on an annotated object (IoU ≥ 0.5, or the hit rule), how often the
+  predicted class equals the annotated class, with a confusion table
+  (`scored/box_labels_<view>_<rule>.csv`). `image_level_from_boxes`: the image's class
+  read off its boxes (summed confidence per class; an asbestos class wins if any
+  asbestos box is present) against the image's class label, in the binary, type and
+  shared views. The same rule applied to the **annotated** boxes gives the ceiling,
+  i.e. how well the box labels agree with the image labels in the data itself. Image
+  classes are written to `predictions.csv` (task `type`) and `predictions_shared.csv`
+  and compared with McNemar / Fisher (`comparisons/*_image_type*.json`).
+  `summary.csv` holds the box scores (raw and stitched), `summary_labels.csv` the
+  label agreement.
 
 ## Notes and caveats
 

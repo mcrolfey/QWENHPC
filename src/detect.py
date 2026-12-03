@@ -54,6 +54,11 @@ Image.MAX_IMAGE_PIXELS = None
 log = logging.getLogger("detect")
 
 IOU_THRESHOLDS = [round(0.5 + 0.05 * i, 2) for i in range(10)]
+# Fibre-friendly matching (thin, often diagonal objects; boxes cut by tile edges):
+LOOSE_IOU = [0.1, 0.25]          # extra, looser IoU thresholds (mAP10, mAP25)
+HIT_THR = 0.5                    # "hit": >= half of the smaller box lies inside the other box ...
+HIT_MAX_AREA_RATIO = 10.0        # ... and the boxes differ in area by at most this factor
+STITCH_GAP = 8.0                 # px: tile pieces closer than this are joined (stitched scoring)
 PATCH = 28  # Qwen2.5-VL: 14 px patches merged 2x2 -> images are resized to multiples of 28
 
 
@@ -186,6 +191,49 @@ def merge_boxes(dets: list[dict], iou_thr: float = 0.5, contain_thr: float = 0.8
                                          overlap_small(k["bbox"], d["bbox"]) < contain_thr) for k in kept):
             kept.append(d)
     return kept
+
+
+def hit_score(a, b) -> float:
+    """Overlap of the smaller box with the larger one (0 when their areas differ more than
+    HIT_MAX_AREA_RATIO times, so a box around a whole tile is not a hit on a small fibre)."""
+    aa, ab = (a[2] - a[0]) * (a[3] - a[1]), (b[2] - b[0]) * (b[3] - b[1])
+    if min(aa, ab) <= 0 or max(aa, ab) / min(aa, ab) > HIT_MAX_AREA_RATIO:
+        return 0.0
+    return overlap_small(a, b)
+
+
+def _touches_crop_edge(bbox, crop, gap: float) -> bool:
+    return bool(crop) and min(bbox[0] - crop[0], bbox[1] - crop[1], crop[2] - bbox[2], crop[3] - bbox[3]) <= gap
+
+
+def stitch_boxes(dets: list[dict], gap: float = STITCH_GAP) -> list[dict]:
+    """Joins pieces of one object that tiling cut apart: boxes of the same class, predicted on
+    different tiles, each touching the edge of its own tile, and touching or overlapping each
+    other (within ``gap`` px) become one box (their union, highest score). Boxes predicted on
+    whole images (no ``crop``) are returned unchanged."""
+    groups = [{**d, "_tiles": {d.get("tile")}, "_edge": _touches_crop_edge(d["bbox"], d.get("crop"), gap)}
+              for d in dets]
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(groups)):
+            for j in range(i + 1, len(groups)):
+                a, b = groups[i], groups[j]
+                if (a["key"] != b["key"] or not (a["_edge"] and b["_edge"]) or a["_tiles"] & b["_tiles"]
+                        or min(a["bbox"][2], b["bbox"][2]) + gap < max(a["bbox"][0], b["bbox"][0])
+                        or min(a["bbox"][3], b["bbox"][3]) + gap < max(a["bbox"][1], b["bbox"][1])):
+                    continue
+                box = [min(a["bbox"][0], b["bbox"][0]), min(a["bbox"][1], b["bbox"][1]),
+                       max(a["bbox"][2], b["bbox"][2]), max(a["bbox"][3], b["bbox"][3])]
+                top = a if a["score"] >= b["score"] else b
+                groups[i] = {**top, "bbox": box, "_tiles": a["_tiles"] | b["_tiles"], "_edge": True,
+                             "pieces": a.get("pieces", 1) + b.get("pieces", 1)}
+                del groups[j]
+                changed = True
+                break
+            if changed:
+                break
+    return [{k: v for k, v in g.items() if not k.startswith("_")} for g in groups]
 
 
 # =========================================================================
@@ -534,7 +582,7 @@ def load_run(run_dir: Path) -> tuple[dict, dict, LabelSpace, LabelSpace]:
     for f in sorted(run_dir.glob("detections_*.jsonl")):
         for line in f.read_text(encoding="utf-8").splitlines():
             r = json.loads(line)
-            dets[r["record_id"]] += r["detections"]
+            dets[r["record_id"]] += [dict(d, tile=r.get("tile"), crop=r.get("crop")) for d in r["detections"]]
             if r.get("crop"):
                 tiled.add(r["record_id"])
     if not gt:
@@ -571,11 +619,23 @@ def views(space: LabelSpace, truth: LabelSpace, gt: dict, mapping=None) -> dict:
     return out
 
 
-def match_view(gt: dict, dets: dict, view: dict) -> tuple[list[dict], list[dict]]:
-    """Greedy matching per image and class at every IoU threshold.
+def _rules() -> dict:
+    """Match columns: tp<IoU x 100> for every IoU threshold, and tphit (the hit rule)."""
+    r = {f"tp{int(round(t * 100))}": (iou, t) for t in sorted(set(IOU_THRESHOLDS + LOOSE_IOU))}
+    r["tphit"] = (hit_score, HIT_THR)
+    return r
 
-    Returns prediction rows (record_id, sample_id, class, score, tp@thr...) and gt
-    count rows (record_id, sample_id, class, n)."""
+
+MATCH_RULES = _rules()
+
+
+def match_view(gt: dict, dets: dict, view: dict) -> tuple[list[dict], list[dict]]:
+    """Greedy one-to-one matching per image and class, for every rule in MATCH_RULES.
+
+    Returns prediction rows (record_id, sample_id, class, score, tp<rule>..., onhit) and gt
+    count rows (record_id, sample_id, class, n, covered). ``onhit``: the box hits *some*
+    annotated box of its class (several boxes on one fibre all count); ``covered``: annotated
+    boxes hit by at least one predicted box."""
     preds, counts = [], []
     for rid, r in gt.items():
         if not view["images"](r):
@@ -591,20 +651,26 @@ def match_view(gt: dict, dets: dict, view: dict) -> tuple[list[dict], list[dict]
                 p_by[c].append(d)
         for c in view["classes"]:
             gs, ps = g_by.get(c, []), sorted(p_by.get(c, []), key=lambda d: -d["score"])
-            counts.append({"record_id": rid, "sample_id": r["sample_id"], "class": c, "n": len(gs)})
-            used = {t: set() for t in IOU_THRESHOLDS}
+            used = {col: set() for col in MATCH_RULES}
+            covered = set()
             for d in ps:
                 row = {"record_id": rid, "sample_id": r["sample_id"], "class": c, "score": d["score"]}
-                ious = [iou(d["bbox"], g) for g in gs]
-                for t in IOU_THRESHOLDS:
+                sims = {"iou": [iou(d["bbox"], g) for g in gs], "hit": [hit_score(d["bbox"], g) for g in gs]}
+                for col, (fn, t) in MATCH_RULES.items():
+                    vals = sims["hit" if fn is hit_score else "iou"]
                     best, bi = 0.0, -1
-                    for gi, v in enumerate(ious):
-                        if gi not in used[t] and v >= t and v > best:
+                    for gi, v in enumerate(vals):
+                        if gi not in used[col] and v >= t and v > best:
                             best, bi = v, gi
                     if bi >= 0:
-                        used[t].add(bi)
-                    row[f"tp{int(t * 100)}"] = int(bi >= 0)
+                        used[col].add(bi)
+                    row[col] = int(bi >= 0)
+                hits = {gi for gi, v in enumerate(sims["hit"]) if v >= HIT_THR}
+                row["onhit"] = int(bool(hits))
+                covered |= hits
                 preds.append(row)
+            counts.append({"record_id": rid, "sample_id": r["sample_id"], "class": c, "n": len(gs),
+                           "covered": len(covered)})
     return preds, counts
 
 
@@ -632,44 +698,58 @@ def view_metrics(preds, counts, classes: list[str], min_score: float = 0.0,
     """AP per class and IoU threshold; precision/recall/F1 at IoU 0.5 for boxes with
     score >= min_score. ``weights``: sample_id -> multiplicity (bootstrap)."""
     import pandas as pd
-    P = pd.DataFrame(preds, columns=["record_id", "sample_id", "class", "score"] +
-                     [f"tp{int(t * 100)}" for t in IOU_THRESHOLDS])
-    C = pd.DataFrame(counts, columns=["record_id", "sample_id", "class", "n"])
+    P = pd.DataFrame(preds, columns=["record_id", "sample_id", "class", "score"] + list(MATCH_RULES) + ["onhit"])
+    C = pd.DataFrame(counts, columns=["record_id", "sample_id", "class", "n", "covered"])
     if weights is not None:
         P = P.assign(w=P["sample_id"].map(weights).fillna(0.0))
         C = C.assign(w=C["sample_id"].map(weights).fillna(0.0))
     else:
         P, C = P.assign(w=1.0), C.assign(w=1.0)
+    # (suffix, tp column of predictions, numerator of recall from the gt counts or None)
+    prf_rules = [("50", "tp50", None), ("25", "tp25", None), ("_hit", "tphit", None), ("_onfibre", "onhit", "covered")]
     per_class, out = {}, {}
     for c in classes:
-        p, n_gt = P[P["class"] == c], float((C.loc[C["class"] == c, "n"] * C.loc[C["class"] == c, "w"]).sum())
-        aps = {t: average_precision(p["score"].to_numpy(), p[f"tp{int(t * 100)}"].to_numpy(), n_gt,
-                                    p["w"].to_numpy()) for t in IOU_THRESHOLDS}
+        p, cc = P[P["class"] == c], C[C["class"] == c]
+        n_gt = float((cc["n"] * cc["w"]).sum())
+        aps = {col: average_precision(p["score"].to_numpy(), p[col].to_numpy(), n_gt, p["w"].to_numpy())
+               for col in MATCH_RULES}
         sel = p[p["score"] >= min_score]
-        tp = float((sel["tp50"] * sel["w"]).sum())
         n_pred = float(sel["w"].sum())
-        prec = tp / n_pred if n_pred else float("nan")
-        rec = tp / n_gt if n_gt else float("nan")
-        f1 = 2 * prec * rec / (prec + rec) if n_pred and n_gt and prec + rec > 0 else (0.0 if n_gt else float("nan"))
-        per_class[c] = {"n_gt": n_gt, "n_pred": n_pred, "tp50": tp, "ap50": aps[0.5], "ap75": aps[0.75],
-                        "ap50_95": float(np.mean([aps[t] for t in IOU_THRESHOLDS])) if n_gt else float("nan"),
-                        "precision50": prec, "recall50": rec, "f1_50": f1}
+        v = {"n_gt": n_gt, "n_pred": n_pred, "ap50": aps["tp50"], "ap75": aps["tp75"], "ap25": aps["tp25"],
+             "ap10": aps["tp10"], "ap_hit": aps["tphit"],
+             "ap50_95": float(np.mean([aps[f"tp{int(round(t * 100))}"] for t in IOU_THRESHOLDS]))
+             if n_gt else float("nan")}
+        for suf, col, rec_col in prf_rules:
+            tp = float((sel[col] * sel["w"]).sum())
+            found = float((cc[rec_col] * cc["w"]).sum()) if rec_col else tp
+            v[f"tp{suf}"], v[f"found{suf}"] = tp, found
+            prec = tp / n_pred if n_pred else float("nan")
+            rec = found / n_gt if n_gt else float("nan")
+            v[f"precision{suf}"], v[f"recall{suf}"] = prec, rec
+            v[f"f1{'_' if not suf.startswith('_') else ''}{suf}"] = (
+                2 * prec * rec / (prec + rec) if n_pred and n_gt and prec + rec > 0 else (0.0 if n_gt else float("nan")))
+        per_class[c] = v
     scored = [v for v in per_class.values() if v["n_gt"] > 0]
     mean = lambda k: float(np.nanmean([v[k] for v in scored])) if scored else float("nan")
-    tp_all = sum(v["tp50"] for v in per_class.values())
     np_all = sum(v["n_pred"] for v in per_class.values())
     ng_all = sum(v["n_gt"] for v in per_class.values())
-    pa = tp_all / np_all if np_all else float("nan")
-    ra = tp_all / ng_all if ng_all else float("nan")
     out.update({"map50": mean("ap50"), "map75": mean("ap75"), "map50_95": mean("ap50_95"),
-                "precision50": pa, "recall50": ra,
-                "f1_50": 2 * pa * ra / (pa + ra) if np_all and ng_all and pa + ra > 0 else 0.0,
+                "map25": mean("ap25"), "map10": mean("ap10"), "map_hit": mean("ap_hit"),
                 "n_gt": ng_all, "n_pred": np_all, "classes_scored": len(scored), "per_class": per_class})
+    for suf, _, _ in prf_rules:
+        tp_all = sum(v[f"tp{suf}"] for v in per_class.values())
+        found_all = sum(v[f"found{suf}"] for v in per_class.values())
+        pa = tp_all / np_all if np_all else float("nan")
+        ra = found_all / ng_all if ng_all else float("nan")
+        out[f"precision{suf}"], out[f"recall{suf}"] = pa, ra
+        out[f"f1{'_' if not suf.startswith('_') else ''}{suf}"] = (
+            2 * pa * ra / (pa + ra) if np_all and ng_all and pa + ra > 0 else 0.0)
     return out
 
 
-def bootstrap_view(preds, counts, classes, n_boot: int, seed: int, keys=("map50", "map50_95", "precision50",
-                                                                          "recall50", "f1_50")) -> dict:
+def bootstrap_view(preds, counts, classes, n_boot: int, seed: int,
+                   keys=("map50", "map50_95", "precision50", "recall50", "f1_50", "map25", "map_hit", "f1_hit",
+                         "precision_onfibre", "recall_onfibre")) -> dict:
     """Cluster bootstrap over specimens (sample_id): 95% intervals."""
     sids = sorted({c["sample_id"] for c in counts})
     if n_boot <= 0 or not sids:
@@ -701,6 +781,94 @@ def image_level(gt: dict, dets: dict, space: LabelSpace, truth: LabelSpace, min_
                      "n_tiles": 0, "y_true": y_true, "y_pred": y_pred, "true_name": [neg, pos][y_true],
                      "pred_name": [neg, pos][y_pred], "true_key": r["image_key"], "pred_key": "",
                      "correct": y_true == y_pred, f"p::{neg}": 1 - s, f"p::{pos}": s})
+    return pd.DataFrame(rows)
+
+
+# ---- Do the box labels agree with the class labels? -------------------------
+def _asbestos_classes(view_name: str, view: dict, space: LabelSpace, truth: LabelSpace) -> set:
+    """Classes of a view that are asbestos (used to give asbestos boxes priority)."""
+    if view_name == "binary":
+        return {"asbestos"}
+    out = set()
+    for sp in (space, truth):
+        for k in sp.keys:
+            if sp.is_asbestos(k):
+                for fn in (view["gt"], view["pred"]):
+                    c = fn(k)
+                    if c is not None:
+                        out.add(c)
+    return out
+
+
+def box_label_agreement(gt: dict, dets: dict, view: dict, rule: str) -> tuple[list[dict], dict]:
+    """Where the model put a box on an annotated object (class-agnostic one-to-one match by the
+    IoU >= 0.5 rule or the hit rule), does its label agree with the annotation's label?
+
+    Returns the matched pairs (record_id, sample_id, true, pred, score) and a summary
+    (agreement = accuracy, balanced accuracy over annotated classes, confusion counts)."""
+    fn, thr = (iou, 0.5) if rule == "iou50" else (hit_score, HIT_THR)
+    rows = []
+    for rid, r in gt.items():
+        if not view["images"](r):
+            continue
+        gs = [(b["bbox"], view["gt"](b["key"])) for b in r["boxes"]]
+        gs = [(b, c) for b, c in gs if c is not None]
+        used = set()
+        for d in sorted(dets.get(rid, []), key=lambda d: -d["score"]):
+            best, bi = 0.0, -1
+            for gi, (g, _) in enumerate(gs):
+                v = fn(d["bbox"], g)
+                if gi not in used and v >= thr and v > best:
+                    best, bi = v, gi
+            if bi < 0:
+                continue
+            used.add(bi)
+            pred = view["pred"](d["key"]) if d["key"] is not None else None
+            rows.append({"record_id": rid, "sample_id": r["sample_id"], "true": gs[bi][1],
+                         "pred": pred if pred is not None else "(other)", "score": d["score"]})
+    summary = {"rule": rule, "pairs": len(rows)}
+    if rows:
+        t = np.array([x["true"] for x in rows]); q = np.array([x["pred"] for x in rows])
+        recalls = {c: float((q[t == c] == c).mean()) for c in sorted(set(t))}
+        cm = defaultdict(Counter)
+        for a, b in zip(t, q):
+            cm[a][b] += 1
+        summary.update({"agreement": float((t == q).mean()), "balanced_agreement": float(np.mean(list(recalls.values()))),
+                        "agreement_per_class": recalls, "confusion": {a: dict(b) for a, b in cm.items()}})
+    return rows, summary
+
+
+def image_class_frame(gt: dict, dets: dict, view_name: str, view: dict, names: dict, asb: set,
+                      from_gt_boxes: bool = False):
+    """The image's class read off its boxes, against the image's class label, in the
+    predictions.csv format of src.evaluate (task "type").
+
+    Rule: the summed box confidence per class; if any asbestos box is present the asbestos
+    class with the highest sum wins (an image with asbestos is an asbestos image), otherwise
+    the class with the highest sum. No box: no answer (counted as wrong). ``names``: class ->
+    display name, in column order. With ``from_gt_boxes`` the annotated boxes are used instead
+    (score 1 each): how well the box labels agree with the image labels in the data itself."""
+    import pandas as pd
+    classes = list(names)
+    rows = []
+    for rid, r in gt.items():
+        true = view["gt"](r["image_key"])
+        if not view["images"](r) or true not in names:
+            continue
+        sums = Counter()
+        boxes = ([{"key": b["key"], "score": 1.0} for b in r["boxes"]] if from_gt_boxes else dets.get(rid, []))
+        for d in boxes:
+            c = (view["gt"] if from_gt_boxes else view["pred"])(d["key"]) if d["key"] is not None else None
+            if c in names:
+                sums[c] += d["score"]
+        pool = {c: v for c, v in sums.items() if c in asb} or dict(sums)
+        pred = max(pool, key=pool.get) if pool else None
+        tot = sum(pool.values())   # probabilities follow the rule, so argmax = the decision
+        rows.append({"record_id": rid, "sample_id": r["sample_id"], "modality": r["modality"], "task": "type",
+                     "n_tiles": 0, "y_true": classes.index(true), "y_pred": classes.index(pred) if pred else -1,
+                     "true_name": names[true], "pred_name": names[pred] if pred else "(no box)",
+                     "true_key": r["image_key"], "pred_key": pred or "", "correct": pred == true,
+                     **{f"p::{names[c]}": (pool.get(c, 0.0) / tot if tot else 0.0) for c in classes}})
     return pd.DataFrame(rows)
 
 
@@ -747,29 +915,76 @@ def run_metrics(args) -> None:
     if cfg_file.exists():
         result["predict_config"] = json.loads(cfg_file.read_text(encoding="utf-8"))
     (run / "scored").mkdir(exist_ok=True)
-    for name, view in views(space, truth, gt, mapping).items():
-        preds, counts = match_view(gt, dets, view)
-        m = view_metrics(preds, counts, view["classes"], args.min_score)
-        m["ci95"] = bootstrap_view(preds, counts, view["classes"], args.bootstrap, args.seed)
-        m["about"] = view["about"]
-        m["images"] = len({c["record_id"] for c in counts})
-        result["views"][name] = m
-        pd.DataFrame(preds).to_csv(run / "scored" / f"matches_{name}.csv", index=False)
-        pd.DataFrame(counts).to_csv(run / "scored" / f"gt_counts_{name}.csv", index=False)
-        pd.DataFrame(m["per_class"]).T.to_csv(run / f"per_class_{name}.csv")
-        log.info("[%s] images=%d gt=%d pred=%d mAP50=%.3f mAP50:95=%.3f P50=%.3f R50=%.3f F1=%.3f",
-                 name, m["images"], m["n_gt"], m["n_pred"], m["map50"], m["map50_95"], m["precision50"],
-                 m["recall50"], m["f1_50"])
+    vs = views(space, truth, gt, mapping)
+    stitched = {rid: stitch_boxes(v) for rid, v in dets.items()}
+    result["boxes_predicted_stitched"] = sum(len(v) for v in stitched.values())
+    result["views_stitched"] = {}
+    for d, sfx, key in ((dets, "", "views"), (stitched, "_stitched", "views_stitched")):
+        for name, view in vs.items():
+            preds, counts = match_view(gt, d, view)
+            m = view_metrics(preds, counts, view["classes"], args.min_score)
+            m["ci95"] = bootstrap_view(preds, counts, view["classes"], args.bootstrap, args.seed)
+            m["about"] = view["about"] + (" (tile pieces stitched)" if sfx else "")
+            m["images"] = len({c["record_id"] for c in counts})
+            result[key][name] = m
+            pd.DataFrame(preds).to_csv(run / "scored" / f"matches_{name}{sfx}.csv", index=False)
+            pd.DataFrame(counts).to_csv(run / "scored" / f"gt_counts_{name}{sfx}.csv", index=False)
+            pd.DataFrame(m["per_class"]).T.to_csv(run / f"per_class_{name}{sfx}.csv")
+            log.info("[%s%s] images=%d gt=%d pred=%d mAP50=%.3f mAP25=%.3f mAPhit=%.3f P/R hit=%.3f/%.3f "
+                     "on-fibre P=%.3f covered R=%.3f", name, sfx, m["images"], m["n_gt"], m["n_pred"], m["map50"],
+                     m["map25"], m["map_hit"], m["precision_hit"], m["recall_hit"], m["precision_onfibre"],
+                     m["recall_onfibre"])
     img = image_level(gt, dets, space, truth, args.min_score)
-    img.to_csv(run / "predictions.csv", index=False)
     names = space.answers("binary")
     cm = classification_metrics(img["y_true"].to_numpy(), img["y_pred"].to_numpy(),
                                 img[[f"p::{n}" for n in names]].to_numpy(), names)
-    result["image_level_binary"] = {k: cm.get(k) for k in ("n", "accuracy", "balanced_accuracy", "sensitivity",
-                                                         "specificity", "cohen_kappa", "roc_auc", "confusion_matrix")}
+    keep = ("n", "invalid_predictions", "accuracy", "balanced_accuracy", "f1_macro", "sensitivity", "specificity",
+            "cohen_kappa", "roc_auc", "confusion_matrix", "class_names")
+    result["image_level_binary"] = {k: cm.get(k) for k in keep}
+
+    # Do the box labels agree with the class labels?
+    keep_boxes = {rid: [d for d in v if d["score"] >= args.min_score] for rid, v in dets.items()}
+    result["box_label_agreement"], result["image_level_from_boxes"] = {}, {}
+    frames = [img]
+    for name, view in vs.items():
+        if name == "any":
+            continue
+        for rule in ("iou50", "hit"):
+            rows, summ = box_label_agreement(gt, keep_boxes, view, rule)
+            result["box_label_agreement"][f"{name}_{rule}"] = summ
+            pd.DataFrame(rows).to_csv(run / "scored" / f"box_labels_{name}_{rule}.csv", index=False)
+        if name == "binary":
+            cnames = {"non-asbestos": names[0], "asbestos": names[1]}
+        elif name == "type":
+            cnames = {k: space.by_key(k).name for k in space.keys}
+        else:
+            cnames = {c: c for c in view["classes"]}
+        asb = _asbestos_classes(name, view, space, truth)
+        entry = {}
+        for src_name, from_gt in (("model_boxes", False), ("annotated_boxes", True)):
+            df = image_class_frame(gt, keep_boxes, name, view, cnames, asb, from_gt_boxes=from_gt)
+            if df.empty:
+                continue
+            cmx = classification_metrics(df["y_true"].to_numpy(), df["y_pred"].to_numpy(),
+                                         df[[f"p::{n}" for n in cnames.values()]].to_numpy(), list(cnames.values()))
+            entry[src_name] = {k: cmx.get(k) for k in keep}
+            if not from_gt and name == "type":
+                frames.append(df)
+            if not from_gt and name == "shared":
+                df.to_csv(run / "predictions_shared.csv", index=False)
+            if from_gt:
+                df.to_csv(run / "scored" / f"image_labels_from_annotations_{name}.csv", index=False)
+        result["image_level_from_boxes"][name] = entry
+        if "model_boxes" in entry:
+            log.info("[%s] image class from boxes: acc=%.3f bal_acc=%s (annotated boxes: acc=%s); box labels "
+                     "agree (hit) %s", name, entry["model_boxes"]["accuracy"], entry["model_boxes"]["balanced_accuracy"],
+                     entry.get("annotated_boxes", {}).get("accuracy"),
+                     result["box_label_agreement"][f"{name}_hit"].get("agreement"))
+    pd.concat(frames, ignore_index=True).to_csv(run / "predictions.csv", index=False)
     (run / "metrics.json").write_text(json.dumps(_json_safe(result), indent=2), encoding="utf-8")
     if args.previews:
         save_previews(gt, dets, run / "previews", args.previews, args.seed, args.min_score)
+        save_previews(gt, stitched, run / "previews_stitched", args.previews, args.seed, args.min_score)
     log.info("Wrote %s", run / "metrics.json")
 
 
@@ -805,7 +1020,8 @@ def run_compare(args) -> None:
         recs = lambda df: df.to_dict("records")
         A, B = (recs(pa), recs(ca)), (recs(pb), recs(cb))
         ma, mb = view_metrics(*A, classes), view_metrics(*B, classes)
-        keys = ("map50", "precision50", "recall50", "f1_50")
+        keys = ("map50", "precision50", "recall50", "f1_50", "map25", "map_hit", "f1_hit", "precision_onfibre",
+                "recall_onfibre")
         obs = {k: mb[k] - ma[k] for k in keys}
         rng = np.random.default_rng(args.seed)
         sa, sb = sorted(set(ca["sample_id"])), sorted(set(cb["sample_id"]))
@@ -837,32 +1053,57 @@ def run_compare(args) -> None:
         log.info("[%s] %s mAP50 %.3f vs %s %.3f: diff %.3f, p=%s (%s)", view, args.name_a, ma["map50"],
                  args.name_b, mb["map50"], obs["map50"], res.get("p_bootstrap", {}).get("map50"),
                  "paired" if paired else "unpaired")
-    if pvals:
-        out["holm_map50"] = holm(pvals)
+    if pvals:   # Holm within each family (raw boxes, stitched boxes)
+        out["holm_map50"] = {**holm({k: v for k, v in pvals.items() if not k.endswith("_stitched")}),
+                             **holm({k: v for k, v in pvals.items() if k.endswith("_stitched")})}
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     Path(args.output).write_text(json.dumps(_json_safe(out), indent=2), encoding="utf-8")
 
 
 def run_report(args) -> None:
     import pandas as pd
-    rows = []
+    rows, lab = [], []
     for f in sorted(Path(args.results_dir).glob("*/metrics.json")):
         m = json.loads(f.read_text(encoding="utf-8"))
         if "views" not in m:
             continue
-        for v, d in m["views"].items():
-            ci = d.get("ci95", {})
-            rows.append({"run": f.parent.name, "view": v, "images": d.get("images"), "gt_boxes": d.get("n_gt"),
-                         "pred_boxes": d.get("n_pred"), "mAP50": d.get("map50"), "mAP50_ci95": ci.get("map50"),
-                         "mAP50_95": d.get("map50_95"), "precision50": d.get("precision50"),
-                         "recall50": d.get("recall50"), "f1_50": d.get("f1_50"),
-                         "image_bal_acc": m.get("image_level_binary", {}).get("balanced_accuracy")})
+        for boxes, key in (("raw", "views"), ("stitched", "views_stitched")):
+            for v, d in m.get(key, {}).items():
+                ci = d.get("ci95", {})
+                rows.append({"run": f.parent.name, "view": v, "boxes": boxes, "images": d.get("images"),
+                             "gt_boxes": d.get("n_gt"), "pred_boxes": d.get("n_pred"),
+                             "mAP50": d.get("map50"), "mAP50_ci95": ci.get("map50"), "mAP50_95": d.get("map50_95"),
+                             "precision50": d.get("precision50"), "recall50": d.get("recall50"),
+                             "f1_50": d.get("f1_50"), "mAP25": d.get("map25"), "mAP25_ci95": ci.get("map25"),
+                             "mAP10": d.get("map10"), "mAP_hit": d.get("map_hit"), "mAP_hit_ci95": ci.get("map_hit"),
+                             "precision_hit": d.get("precision_hit"), "recall_hit": d.get("recall_hit"),
+                             "f1_hit": d.get("f1_hit"), "precision_onfibre": d.get("precision_onfibre"),
+                             "recall_onfibre": d.get("recall_onfibre"),
+                             "image_bal_acc": m.get("image_level_binary", {}).get("balanced_accuracy")})
+        ib = m.get("image_level_binary", {})
+        lab.append({"run": f.parent.name, "view": "binary (any asbestos box)", "images": ib.get("n"),
+                    "image_acc": ib.get("accuracy"), "image_bal_acc": ib.get("balanced_accuracy"),
+                    "image_f1_macro": ib.get("f1_macro")})
+        for v, e in m.get("image_level_from_boxes", {}).items():
+            mb, ab = e.get("model_boxes", {}), e.get("annotated_boxes", {})
+            ag = {r: m.get("box_label_agreement", {}).get(f"{v}_{r}", {}) for r in ("iou50", "hit")}
+            lab.append({"run": f.parent.name, "view": v, "images": mb.get("n"), "image_acc": mb.get("accuracy"),
+                        "image_bal_acc": mb.get("balanced_accuracy"), "image_f1_macro": mb.get("f1_macro"),
+                        "image_no_box": mb.get("invalid_predictions"),
+                        "annotations_image_acc": ab.get("accuracy"), "annotations_image_bal_acc": ab.get("balanced_accuracy"),
+                        "box_pairs_iou50": ag["iou50"].get("pairs"), "box_label_agree_iou50": ag["iou50"].get("agreement"),
+                        "box_pairs_hit": ag["hit"].get("pairs"), "box_label_agree_hit": ag["hit"].get("agreement"),
+                        "box_label_bal_agree_hit": ag["hit"].get("balanced_agreement")})
     if not rows:
         raise SystemExit(f"No scored runs in {args.results_dir}")
     df = pd.DataFrame(rows)
     df.to_csv(Path(args.results_dir) / "summary.csv", index=False)
-    with pd.option_context("display.width", 200, "display.max_columns", 20):
-        print(df.round(3).to_string(index=False))
+    lf = pd.DataFrame(lab)
+    lf.to_csv(Path(args.results_dir) / "summary_labels.csv", index=False)
+    with pd.option_context("display.width", 250, "display.max_columns", 30):
+        print(df.drop(columns=[c for c in df.columns if c.endswith("ci95")]).round(3).to_string(index=False))
+        print()
+        print(lf.round(3).to_string(index=False))
 
 
 def main() -> None:
@@ -910,7 +1151,8 @@ def main() -> None:
     c.add_argument("--b", required=True)
     c.add_argument("--name_a", default="A")
     c.add_argument("--name_b", default="B")
-    c.add_argument("--views", nargs="+", default=["any", "binary", "type", "shared"])
+    c.add_argument("--views", nargs="+", default=["any", "binary", "type", "shared", "any_stitched",
+                                                     "binary_stitched", "type_stitched", "shared_stitched"])
     c.add_argument("--pair", choices=["auto", "none"], default="auto")
     c.add_argument("--bootstrap", type=int, default=500)
     c.add_argument("--seed", type=int, default=0)

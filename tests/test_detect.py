@@ -7,9 +7,9 @@ from PIL import Image
 
 from conftest import MINERAL_CONFIG
 from src.boxes import Box
-from src.detect import (DetectConfig, DetectionDataset, average_precision, format_answer, label_key,
-                        match_view, merge_boxes, object_scores, parse_detections, run_compare, run_metrics,
-                        sample_records, smart_resize, view_metrics, views)
+from src.detect import (DetectConfig, DetectionDataset, average_precision, box_label_agreement, format_answer,
+                        hit_score, label_key, match_view, merge_boxes, object_scores, parse_detections, run_compare,
+                        run_metrics, run_report, sample_records, smart_resize, stitch_boxes, view_metrics, views)
 from src.labels import LabelSpace
 
 
@@ -133,6 +133,17 @@ def test_metrics_and_compare(tmp_path):
     t = m["views"]["type"]["per_class"]
     assert t["amosite"]["recall50"] == 0 and t["chrysotile"]["ap50"] == pytest.approx(1.0)
     assert m["image_level_binary"]["accuracy"] == 1.0
+    # labels: the crocidolite box sits on the amosite fibre -> located, but wrongly named
+    ag = m["box_label_agreement"]["type_iou50"]
+    assert ag["pairs"] == 3 and ag["agreement"] == pytest.approx(2 / 3)
+    assert m["box_label_agreement"]["binary_iou50"]["agreement"] == 1.0
+    # image class from boxes: r1 is a chrysotile image; chrysotile 0.9 beats crocidolite 0.8
+    tl = m["image_level_from_boxes"]["type"]
+    assert tl["model_boxes"]["accuracy"] == 1.0 and tl["annotated_boxes"]["n"] == 2
+    pred = __import__("pandas").read_csv(tmp_path / "a" / "predictions.csv")
+    assert set(pred["task"]) == {"binary", "type"}
+    run_report(Namespace(results_dir=str(tmp_path)))
+    assert (tmp_path / "summary_labels.csv").exists()
     run_compare(Namespace(a=str(tmp_path / "a"), b=str(tmp_path / "b"), name_a="a", name_b="b",
                           views=["any", "type", "shared"], pair="auto", bootstrap=50, seed=0,
                           output=str(tmp_path / "cmp.json")))
@@ -148,3 +159,41 @@ def test_views_skip_type_for_unknown_test_classes():
     assert "type" not in views(space, space, gt)
     preds, counts = match_view(gt, {"r": []}, views(space, space, gt)["any"])
     assert view_metrics(preds, counts, ["object"])["recall50"] == 0.0
+
+
+def test_hit_rule_counts_pieces_of_a_thin_fibre():
+    fibre = [0, 0, 400, 400]                       # diagonal fibre: big, mostly empty box
+    piece = [0, 0, 150, 150]                       # model boxed the first part only
+    assert hit_score(piece, fibre) == 1.0          # IoU would be only 0.14
+    assert hit_score([0, 0, 2000, 2000], [0, 0, 100, 100]) == 0.0   # far bigger box is not a hit
+    space = LabelSpace.load(MINERAL_CONFIG)
+    gt = {"r": {"record_id": "r", "sample_id": "s", "image_key": "chrysotile",
+                "boxes": [{"bbox": fibre, "key": "chrysotile"}]}}
+    dets = {"r": [{"bbox": piece, "key": "chrysotile", "score": 0.9},
+                  {"bbox": [250, 250, 400, 400], "key": "chrysotile", "score": 0.8}]}
+    v = views(space, space, gt)["any"]
+    m = view_metrics(*match_view(gt, dets, v), v["classes"])
+    assert m["recall50"] == 0 and m["recall_hit"] == 1.0 and m["precision_hit"] == 0.5
+    assert m["precision_onfibre"] == 1.0 and m["recall_onfibre"] == 1.0   # both pieces lie on the fibre
+
+
+def test_stitch_joins_tile_pieces_only():
+    a = {"bbox": [400, 100, 512, 160], "key": "c", "score": 0.9, "tile": 0, "crop": [0, 0, 512, 512]}
+    b = {"bbox": [460, 150, 600, 200], "key": "c", "score": 0.7, "tile": 1, "crop": [460, 0, 972, 512]}
+    far = {"bbox": [800, 400, 850, 450], "key": "c", "score": 0.5, "tile": 1, "crop": [460, 0, 972, 512]}
+    other = {"bbox": [470, 150, 600, 200], "key": "d", "score": 0.6, "tile": 1, "crop": [460, 0, 972, 512]}
+    got = stitch_boxes([a, b, far, other])
+    joined = [g for g in got if g.get("pieces") == 2]
+    assert len(got) == 3 and joined[0]["bbox"] == [400, 100, 600, 200] and joined[0]["score"] == 0.9
+    whole = [{"bbox": [0, 0, 10, 10], "key": "c", "score": 1.0, "tile": -1, "crop": None}] * 2
+    assert len(stitch_boxes(whole)) == 2             # whole images are never stitched
+
+
+def test_box_label_agreement_reports_wrong_names():
+    space = LabelSpace.load(MINERAL_CONFIG)
+    gt = {"r": {"record_id": "r", "sample_id": "s", "image_key": "amosite",
+                "boxes": [{"bbox": [0, 0, 10, 10], "key": "amosite"}]}}
+    dets = {"r": [{"bbox": [0, 0, 10, 10], "key": "chrysotile", "score": 0.9}]}
+    rows, summ = box_label_agreement(gt, dets, views(space, space, gt)["type"], "iou50")
+    assert summ["pairs"] == 1 and summ["agreement"] == 0.0
+    assert summ["confusion"] == {"amosite": {"chrysotile": 1}}
